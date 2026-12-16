@@ -211,3 +211,54 @@ describe("management and the Marketing lead", () => {
     expect((await cc("cc-lead-01", "PATCH", `/tasks/${t.id}`, { version: moved.body.task.version, title: "x" })).status).toBe(404);
   });
 });
+
+describe("actor-scoped task list (live permissions, nothing cached)", () => {
+  it("Thao lists only her own current tasks; done tasks only when asked", async () => {
+    const a = (await cc("cc-lead-01", "POST", "/tasks", { title: "List: Thao open", brand_id: sb, assignee_id: thao }, { "idempotency-key": key("l1") })).body.task;
+    const b = (await cc("cc-lead-01", "POST", "/tasks", { title: "List: Mai open", brand_id: sb, assignee_id: mai }, { "idempotency-key": key("l2") })).body.task;
+    const l = await cc("cc-thao-01", "GET", "/tasks");
+    expect(l.status).toBe(200);
+    const ids = l.body.tasks.map((t: any) => t.id);
+    expect(ids).toContain(a.id);
+    expect(ids).not.toContain(b.id);
+    expect(l.body.tasks.every((t: any) => t.assignee.id === thao && t.status !== "done")).toBe(true);
+    await cc("cc-thao-01", "POST", `/tasks/${a.id}/completion`, { done: true, version: a.version });
+    expect((await cc("cc-thao-01", "GET", "/tasks")).body.tasks.map((t: any) => t.id)).not.toContain(a.id);
+    expect((await cc("cc-thao-01", "GET", "/tasks?include_done=1")).body.tasks.map((t: any) => t.id)).toContain(a.id);
+  });
+  it("revoking Thao's brand access removes her tasks from the list and detail at once, and restoring it brings them back", async () => {
+    const t = (await cc("cc-lead-01", "POST", "/tasks", { title: "List: brand access", brand_id: sb, assignee_id: thao }, { "idempotency-key": key("l3") })).body.task;
+    expect((await cc("cc-thao-01", "GET", "/tasks")).body.tasks.map((x: any) => x.id)).toContain(t.id);
+    await q("delete from user_brand_access where user_id = $1 and brand_id = $2", [thao, sb]);
+    try {
+      expect((await cc("cc-thao-01", "GET", "/tasks")).body.tasks.map((x: any) => x.id)).not.toContain(t.id);
+      expect((await cc("cc-thao-01", "GET", `/tasks/${t.id}`)).status).toBe(404);
+      expect((await cc("cc-thao-01", "PATCH", `/tasks/${t.id}`, { version: t.version, due_date: "2031-01-01" })).status).toBe(404);
+    } finally {
+      await q("insert into user_brand_access (user_id, brand_id) values ($1,$2)", [thao, sb]);
+    }
+    expect((await cc("cc-thao-01", "GET", "/tasks")).body.tasks.map((x: any) => x.id)).toContain(t.id);
+  });
+  it("a reassigned task leaves Thao's list at once", async () => {
+    const t = (await cc("cc-lead-01", "POST", "/tasks", { title: "List: reassigned", brand_id: sb, assignee_id: thao }, { "idempotency-key": key("l4") })).body.task;
+    await cc("cc-lead-01", "PATCH", `/tasks/${t.id}`, { version: t.version, assignee_id: mai });
+    expect((await cc("cc-thao-01", "GET", "/tasks")).body.tasks.map((x: any) => x.id)).not.toContain(t.id);
+  });
+  it("the Marketing lead stays within the brands their own account can access; management sees every brand", async () => {
+    // The lead has Fictional Plants only; Mai also has Other Brand.
+    expect((await cc("cc-lead-01", "POST", "/tasks", { title: "Lead other brand", brand_id: other, assignee_id: mai }, { "idempotency-key": key("l5") })).status).toBe(403);
+    const m = await cc("cc-mgmt-01", "POST", "/tasks", { title: "Mgmt other brand", brand_id: other, assignee_id: mai }, { "idempotency-key": key("l6") });
+    expect(m.status).toBe(201);
+    expect((await cc("cc-lead-01", "GET", "/tasks")).body.tasks.map((x: any) => x.id)).not.toContain(m.body.id);
+    expect((await cc("cc-lead-01", "GET", `/tasks/${m.body.id}`)).status).toBe(404);
+    expect((await cc("cc-lead-01", "PATCH", `/tasks/${m.body.id}`, { version: m.body.task.version, title: "x" })).status).toBe(404);
+    expect((await cc("cc-mgmt-01", "GET", "/tasks")).body.tasks.map((x: any) => x.id)).toContain(m.body.id);
+    const ctx = await cc("cc-lead-01", "GET", "/context");
+    expect(ctx.body.members.find((x: any) => x.id === mai).brands.map((b: any) => b.name)).toEqual(["Fictional Plants"]);
+  });
+  it("lists never include non-Marketing tasks", async () => {
+    const seoTask = await task(admin, { title: "List: SEO", brand_id: sb, assignee_id: outsider });
+    for (const who of ["cc-mgmt-01", "cc-lead-01", "cc-thao-01"])
+      expect((await cc(who, "GET", "/tasks")).body.tasks.map((x: any) => x.id)).not.toContain(seoTask.id);
+  });
+});

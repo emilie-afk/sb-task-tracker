@@ -1,6 +1,7 @@
 // Command Center task integration (Command Center server -> Task Tracker). Server-to-server only.
 //
 //   GET   /api/command-center/v1/context                  who the acting person is here, what they may do, the Marketing team
+//   GET   /api/command-center/v1/tasks                    the Marketing tasks the acting person may see now (their permissions)
 //   GET   /api/command-center/v1/tasks/:id                one Marketing task the acting person may act on (with its version)
 //   POST  /api/command-center/v1/tasks                    create a Marketing task (Idempotency-Key header required)
 //   PATCH /api/command-center/v1/tasks/:id                edit / reschedule / reassign (version required)
@@ -22,10 +23,14 @@
 // - Capabilities:
 //     management, marketing_lead   create Marketing tasks, edit them, reassign them between Marketing members.
 //                                  Only tasks whose CURRENT assignee is a Marketing member, only Marketing members
-//                                  as assignees. No completion, deletion, brand or KPI changes.
+//                                  as assignees. No completion, deletion, brand or KPI changes. The Marketing lead
+//                                  also stays within the brands their own Task Tracker account can access.
 //     self                         the person's own current tasks, with this app's existing staff rules: edit the
 //                                  fields staff may edit (title, note, type, due date, repeat), mark done / not done.
 //                                  No creation, reassignment or deletion.
+// - Lists and details are read live through the task list's own handler with the acting person's permissions (brand
+//   access, current assignment), on every request. Nothing is cached here, so a revoked assignment or brand access
+//   takes effect at once.
 // - Every change runs through the task editor's own handlers and checks (the same validation, assignment,
 //   recurrence, completion and version rules, under a row lock). task_history records the mapped person as the
 //   actor; audit_events records that the change came from the Command Center.
@@ -99,8 +104,13 @@ async function authenticate(req: Request): Promise<{ session: Session; capabilit
     // The person's own permissions, exactly as when they use the task editor: staff, their assigned brands.
     const brands = await query<{ brand_id: string }>("select brand_id from user_brand_access where user_id = $1", [u.id]);
     session = { sessionId: "command-center", userId: u.id, email: u.email, displayName: u.display_name, role: "staff", brandIds: new Set(brands.map((b) => b.brand_id)), allBrands: false, integration };
+  } else if (mapped.capability === "marketing_lead") {
+    // Task-editor powers, narrowed by `integration` (policy.ts) to Marketing tasks and Marketing assignees, and to the
+    // brands the lead's own account can access (read through taskReadScope / assertReadable, create through policy).
+    const brands = await query<{ brand_id: string }>("select brand_id from user_brand_access where user_id = $1", [u.id]);
+    session = { sessionId: "command-center", userId: u.id, email: u.email, displayName: u.display_name, role: "administrator", brandIds: new Set(brands.map((b) => b.brand_id)), allBrands: false, integration };
   } else {
-    // Task-editor powers, narrowed by `integration` (policy.ts) to Marketing tasks and Marketing assignees.
+    // Management reads every brand in Task Tracker; editing is narrowed by `integration` to Marketing tasks.
     session = { sessionId: "command-center", userId: u.id, email: u.email, displayName: u.display_name, role: "administrator", brandIds: new Set(), allBrands: true, integration };
   }
   return { session, capability: mapped.capability, mapping, ccActor };
@@ -135,12 +145,13 @@ async function scopedTask(capability: Capability, mapping: Mapping, s: Session, 
 }
 
 /** Runs one of the task editor's own handlers with the integration session (its checks, its transaction). */
-async function viaEditor(method: string, path: string, s: Session, body: unknown) {
+async function viaEditor(method: string, path: string, s: Session, body?: unknown, params: Record<string, string> = {}) {
   const { buildRouter } = await import("./app");
   const found = buildRouter().match(method, path);
   if (!found || found === "method" || !found.route.roles.includes(s.role)) throw new HttpError(404, "not_found", "No such endpoint.");
   const url = new URL(`${appOrigin()}/api${path}`);
-  const req = new Request(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  const req = method === "GET" ? new Request(url) : new Request(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   return found.route.h({ req, url, params: found.params, session: s }) as Promise<any>;
 }
 
@@ -165,6 +176,7 @@ export async function handleCommandCenter(req: Request, path: string): Promise<R
 
     if (sub === "/context" && req.method === "GET") {
       const ids = capability === "self" ? [s.userId] : [...mapping.members];
+      const mayUse = (b: { id: string }) => s.allBrands || s.brandIds.has(b.id);
       const people = await query<any>(
         `select u.id, u.display_name name, coalesce(json_agg(json_build_object('id', b.id, 'name', b.display_name) order by lower(b.display_name))
                   filter (where b.id is not null), '[]') brands
@@ -173,8 +185,25 @@ export async function handleCommandCenter(req: Request, path: string): Promise<R
       return json({
         actor: { user_id: s.userId, name: s.displayName, capability },
         can: capability === "self" ? { create: false, edit: true, reassign: false, complete: true } : { create: true, edit: true, reassign: true, complete: false },
-        members: people.map((p) => ({ id: p.id, name: p.name, brands: p.brands })),
+        members: people.map((p) => ({ id: p.id, name: p.name, brands: (p.brands as { id: string; name: string }[]).filter(mayUse) })),
       });
+    }
+
+    if (sub === "/tasks" && req.method === "GET") {
+      // The task list's own handler, as the acting person, one Marketing person at a time; then the actor's scope.
+      const url = new URL(req.url);
+      const includeDone = url.searchParams.get("include_done") === "1";
+      const people = capability === "self" ? [s.userId] : [...mapping.members];
+      const out: any[] = []; let truncated = false;
+      for (const person of people) {
+        for (let offset = 0; ; offset += 200) {
+          const page = await viaEditor("GET", "/tasks", s, undefined, { person, brand: "all", brand_status: "active", limit: "200", offset: String(offset) });
+          for (const t of page.items) if (inScope(capability, mapping, s.userId, t) && (includeDone || t.status !== "done")) out.push(view(capability, s, t));
+          if (offset + 200 >= page.total) break;
+          if (offset >= 800) { truncated = true; break; }
+        }
+      }
+      return json({ tasks: out, truncated, include_done: includeDone, read_at: new Date().toISOString() });
     }
 
     const one_ = /^\/tasks\/([^/]+)$/.exec(sub);

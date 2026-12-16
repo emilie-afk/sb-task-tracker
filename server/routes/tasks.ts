@@ -5,7 +5,7 @@ import type { Router, Ctx } from "../router";
 import { ALL, EDITORS } from "../router";
 import { query, one, tx } from "../db";
 import { HttpError, badRequest, forbidden, readJson } from "../http";
-import { isAdmin, taskReadScope, assertCanEditTask, assertIntegrationAssignee, STAFF_TASK_FIELDS, canReadBrand } from "../policy";
+import { isAdmin, taskReadScope, assertCanEditTask, assertIntegrationAssignee, assertIntegrationBrand, STAFF_TASK_FIELDS, canReadBrand } from "../policy";
 import { parse, uuid, isoDate, version, line, text, taskType, rule, weekdays, qp, UUID_RE } from "../validate";
 import { todayVN, addDays, isIsoDate, isoWeekday } from "../../shared/dates";
 import { isSeriesOccurrence, seriesOccurrences, normaliseDays, scheduleText } from "../../shared/recurrence";
@@ -139,6 +139,7 @@ export async function prepareCreate(c: any, s: Session, b: z.infer<typeof create
     if (!b.brand_id || !s.brandIds.has(b.brand_id)) throw forbidden("Choose one of your assigned brands.");
   }
   assertIntegrationAssignee(s, assignee);
+  assertIntegrationBrand(s, b.brand_id);
   if (b.brand_id) await assertBrandOpen(c, b.brand_id);
   await assertAssignable(c, assignee, b.brand_id);
   if (b.recurrence && !b.due_date) throw badRequest("A repeating task needs a start date.");

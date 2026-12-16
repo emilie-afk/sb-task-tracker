@@ -36,6 +36,15 @@ export function assertCanEditTask(s: Session, t: { assignee_id: string; brand_id
   if (!canEditTask(s, t)) throw forbidden("You can change only your own tasks in brands you are assigned to.");
 }
 
+/**
+ * Command Center Marketing lead: only brands the lead can access in Task Tracker (their own brand access, unchanged).
+ * Management (all brands) and everyone else: no-op.
+ */
+export function assertIntegrationBrand(s: Session, brandId: string | null) {
+  if (s.integration && s.integration.capability !== "self" && !s.allBrands && (brandId === null || !s.brandIds.has(brandId)))
+    throw forbidden("Choose a brand you have access to.");
+}
+
 /** Command Center management / Marketing lead may assign only to Marketing members. No-op for everyone else. */
 export function assertIntegrationAssignee(s: Session, assigneeId: string) {
   if (s.integration && s.integration.capability !== "self" && !s.integration.members.has(assigneeId))
