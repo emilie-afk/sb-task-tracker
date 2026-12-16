@@ -1,4 +1,4 @@
-// Private API under /api/*. Everything except sign-in and the reporting endpoint needs a valid server session.
+// Private API under /api/*. Everything except sign-in, the reporting endpoint and the read-only API needs a valid server session.
 // Order of checks for each request:
 //   1. sign-in routes (no session) and the reporting endpoint (its own credential only)
 //   2. session lookup (fails closed on database errors)
@@ -10,6 +10,7 @@ import { readSession, loginRedirect, handleCallback, logoutResponse, csrfToken, 
 import { appOrigin } from "./config";
 import { hit, accountKey, RATE } from "./rateLimit";
 import { handleReporting } from "./reporting";
+import { handleReadonly } from "./readonlyApi";
 import { handlePlanning } from "./planning";
 import { handleSlackIntake } from "./slackIntake";
 import { registerTasks } from "./routes/tasks";
@@ -47,6 +48,8 @@ export function createApp() {
     try {
       if (path === "/auth/login" && req.method === "GET") return await loginRedirect(req);
       if (path === "/auth/callback" && req.method === "GET") return await handleCallback(req);
+      // Read-only API for the management dashboard: its own credential only, never a session (server/readonlyApi.ts).
+      if (path === "/readonly/v1" || path.startsWith("/readonly/v1/")) return await handleReadonly(req);
       if (path.startsWith("/reporting/")) return await handleReporting(req, path);
       if (path.startsWith("/planning/")) return await handlePlanning(req, path);
       if (path.startsWith("/slack-intake/")) return await handleSlackIntake(req, path);
