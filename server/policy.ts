@@ -29,7 +29,17 @@ export function canEditTask(s: Session, t: { assignee_id: string; brand_id: stri
   return t.assignee_id === s.userId && t.brand_id !== null && s.brandIds.has(t.brand_id);
 }
 export function assertCanEditTask(s: Session, t: { assignee_id: string; brand_id: string | null }) {
+  // Command Center management / Marketing lead: only tasks currently held by a Marketing member (checked on the
+  // locked row, so a reassignment made a moment earlier is respected).
+  if (s.integration && s.integration.capability !== "self" && !s.integration.members.has(t.assignee_id))
+    throw forbidden("This task is not a Marketing task.");
   if (!canEditTask(s, t)) throw forbidden("You can change only your own tasks in brands you are assigned to.");
+}
+
+/** Command Center management / Marketing lead may assign only to Marketing members. No-op for everyone else. */
+export function assertIntegrationAssignee(s: Session, assigneeId: string) {
+  if (s.integration && s.integration.capability !== "self" && !s.integration.members.has(assigneeId))
+    throw forbidden("Choose a member of the Marketing team.");
 }
 
 /** Whose KPI scorecards and personal summaries this person may read. */

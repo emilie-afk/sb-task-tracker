@@ -1,0 +1,213 @@
+// Command Center task integration (server/commandCenter.ts). All people, brands and tasks are fictional.
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { freshDb, q, app, person, brand, login, task, closePool, ORIGIN, type Who } from "./helpers";
+
+const TOKEN = "cc-test-token-0123456789-abcdefghijklmnop";
+let sb: string, other: string;
+let admin: Who, mgmt: string, lead: string, thao: string, mai: string, outsider: string, archivedMember: string;
+
+function setMapping(extra: Record<string, unknown> = {}) {
+  process.env.COMMAND_CENTER_TASK_ACTORS = JSON.stringify({
+    members: [lead, thao, mai, archivedMember],
+    actors: {
+      "cc-mgmt-01": { user: mgmt, capability: "management" },
+      "cc-lead-01": { user: lead, capability: "marketing_lead" },
+      "cc-thao-01": { user: thao, capability: "self" },
+      "cc-mai-001": { user: mai, capability: "self" },
+      "cc-out-001": { user: outsider, capability: "self" },        // not a Marketing member: refused
+      "cc-mgmt-st": { user: outsider, capability: "management" },  // staff cannot hold the management capability
+      "cc-arch-01": { user: archivedMember, capability: "self" },
+      ...extra,
+    },
+  });
+}
+
+async function cc(actor: string | null, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
+  const h: Record<string, string> = { authorization: `Bearer ${TOKEN}`, ...headers };
+  if (actor) h["x-command-center-actor"] = actor;
+  if (body !== undefined) h["content-type"] = "application/json";
+  const r = await app(new Request(`${ORIGIN}/api/command-center/v1${path}`, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }));
+  return { status: r.status, body: await r.json() as any };
+}
+const key = (n: string) => `test-key-${n}-0000000000`;
+
+beforeAll(async () => {
+  await freshDb();
+  sb = await brand("Fictional Plants");
+  other = await brand("Other Brand");
+  admin = await login(await person("admin@example.test", "Avery Admin", "administrator"));
+  mgmt = await person("boss@example.test", "Morgan Manager", "management");
+  lead = await person("lead@example.test", "Lena Lead", "staff", "active", [sb]);
+  thao = await person("thao@example.test", "Thao Test", "staff", "active", [sb]);
+  mai = await person("mai@example.test", "Mai Member", "staff", "active", [sb, other]);
+  outsider = await person("seo@example.test", "Sam Seo", "staff", "active", [sb]);
+  archivedMember = await person("gone@example.test", "Gail Gone", "staff", "archived", [sb]);
+  Object.assign(process.env, { COMMAND_CENTER_TASKS_ENABLED: "true", COMMAND_CENTER_TASKS_TOKEN: TOKEN });
+  setMapping();
+});
+afterAll(async () => { await closePool(); });
+beforeEach(() => {
+  Object.assign(process.env, { COMMAND_CENTER_TASKS_ENABLED: "true", COMMAND_CENTER_TASKS_TOKEN: TOKEN });
+  delete process.env.COMMAND_CENTER_TASKS_TOKEN_NEXT; delete process.env.READONLY_API_TOKEN;
+  setMapping();
+});
+
+describe("credential, switch and identity", () => {
+  it("is off unless switched on, and refuses missing or wrong credentials", async () => {
+    process.env.COMMAND_CENTER_TASKS_ENABLED = "false";
+    expect((await cc("cc-thao-01", "GET", "/context")).status).toBe(503);
+    process.env.COMMAND_CENTER_TASKS_ENABLED = "true";
+    const none = await app(new Request(`${ORIGIN}/api/command-center/v1/context`, { headers: { "x-command-center-actor": "cc-thao-01" } }));
+    expect(none.status).toBe(401);
+    const wrong = await app(new Request(`${ORIGIN}/api/command-center/v1/context`, { headers: { authorization: `Bearer ${"x".repeat(40)}`, "x-command-center-actor": "cc-thao-01" } }));
+    expect(wrong.status).toBe(401);
+  });
+  it("fails closed when the token equals another secret or the mapping is malformed", async () => {
+    process.env.READONLY_API_TOKEN = TOKEN;
+    expect((await cc("cc-thao-01", "GET", "/context")).body.error.code).toBe("integration_misconfigured");
+    delete process.env.READONLY_API_TOKEN;
+    process.env.COMMAND_CENTER_TASK_ACTORS = "{\"members\":[\"not-an-id\"],\"actors\":{}}";
+    expect((await cc("cc-thao-01", "GET", "/context")).status).toBe(503);
+  });
+  it("never accepts a browser session instead of the credential", async () => {
+    const r = await app(new Request(`${ORIGIN}/api/command-center/v1/context`, { headers: { cookie: admin.cookie, "x-command-center-actor": "cc-thao-01" } }));
+    expect(r.status).toBe(401);
+  });
+  it("refuses unmapped accounts, archived people and roles that do not fit the capability", async () => {
+    expect((await cc("cc-unknown", "GET", "/context")).body.error.code).toBe("actor_not_mapped");
+    expect((await cc(null, "GET", "/context")).body.error.code).toBe("actor_not_mapped");
+    expect((await cc("cc-out-001", "GET", "/context")).body.error.code).toBe("actor_not_permitted");
+    expect((await cc("cc-mgmt-st", "GET", "/context")).body.error.code).toBe("actor_not_permitted");
+    expect((await cc("cc-arch-01", "GET", "/context")).body.error.code).toBe("actor_not_permitted");
+  });
+  it("context: Thao sees only herself; management sees the active Marketing team", async () => {
+    const t = await cc("cc-thao-01", "GET", "/context");
+    expect(t.status).toBe(200);
+    expect(t.body.actor).toMatchObject({ user_id: thao, capability: "self" });
+    expect(t.body.members.map((m: any) => m.id)).toEqual([thao]);
+    expect(t.body.can).toEqual({ create: false, edit: true, reassign: false, complete: true });
+    const m = await cc("cc-mgmt-01", "GET", "/context");
+    expect(m.body.members.map((x: any) => x.name)).toEqual(["Lena Lead", "Mai Member", "Thao Test"]); // archived member left out
+    expect(m.body.members.find((x: any) => x.id === mai).brands.map((b: any) => b.name)).toEqual(["Fictional Plants", "Other Brand"]);
+  });
+});
+
+describe("creating Marketing tasks", () => {
+  it("the Marketing lead creates a task for Thao; a retried request returns the same task", async () => {
+    const body = { title: "Write the December newsletter", brand_id: sb, assignee_id: thao, due_date: "2030-01-10" };
+    const a = await cc("cc-lead-01", "POST", "/tasks", body, { "idempotency-key": key("lead1") });
+    expect(a.status).toBe(201);
+    expect(a.body.task).toMatchObject({ title: body.title, assignee: { id: thao }, due_date: "2030-01-10", actions: { edit: true, reassign: true, complete: false } });
+    const b = await cc("cc-lead-01", "POST", "/tasks", body, { "idempotency-key": key("lead1") });
+    expect(b.status).toBe(200);
+    expect(b.body).toMatchObject({ id: a.body.id, replay: true });
+    expect((await q("select count(*)::int n from tasks where title = $1", [body.title]))[0].n).toBe(1);
+    const h = await q("select actor_id, action from task_history where task_id = $1", [a.body.id]);
+    expect(h).toEqual([{ actor_id: lead, action: "created" }]);
+    const au = await q("select actor_id, actor_label, action, details from audit_events where target_id = $1", [a.body.id]);
+    expect(au).toHaveLength(1);
+    expect(au[0]).toMatchObject({ actor_id: lead, actor_label: "command_center", action: "cc_task_created", details: { command_center_account: "cc-lead-01", capability: "marketing_lead" } });
+  });
+  it("concurrent retries with one key create one task", async () => {
+    const body = { title: "Concurrent creation", brand_id: sb, assignee_id: mai };
+    const rs = await Promise.all([1, 2, 3, 4].map(() => cc("cc-mgmt-01", "POST", "/tasks", body, { "idempotency-key": key("race") })));
+    expect(new Set(rs.map((r) => r.body.id)).size).toBe(1);
+    expect(rs.filter((r) => r.status === 201)).toHaveLength(1);
+    expect((await q("select count(*)::int n from tasks where title = $1", [body.title]))[0].n).toBe(1);
+  });
+  it("a reused key with a different request is refused", async () => {
+    await cc("cc-lead-01", "POST", "/tasks", { title: "First", brand_id: sb, assignee_id: thao }, { "idempotency-key": key("reuse") });
+    const r = await cc("cc-lead-01", "POST", "/tasks", { title: "Second", brand_id: sb, assignee_id: thao }, { "idempotency-key": key("reuse") });
+    expect(r.status).toBe(409);
+    expect((await q("select count(*)::int n from tasks where title = 'Second'"))[0].n).toBe(0);
+  });
+  it("requires a key; refuses non-Marketing assignees, Thao creating, and the editor's own rules still apply", async () => {
+    expect((await cc("cc-lead-01", "POST", "/tasks", { title: "No key", brand_id: sb, assignee_id: thao })).status).toBe(400);
+    expect((await cc("cc-lead-01", "POST", "/tasks", { title: "To SEO", brand_id: sb, assignee_id: outsider }, { "idempotency-key": key("seo") })).status).toBe(403);
+    expect((await cc("cc-thao-01", "POST", "/tasks", { title: "Mine", brand_id: sb, assignee_id: thao }, { "idempotency-key": key("thao") })).status).toBe(403);
+    // Thao has no access to the other brand: the editor's assignability rule refuses it.
+    expect((await cc("cc-mgmt-01", "POST", "/tasks", { title: "Wrong brand", brand_id: other, assignee_id: thao }, { "idempotency-key": key("brand") })).body.error.code).toBe("assignee_lacks_brand_access");
+    // Body fields cannot name an actor or role.
+    expect((await cc("cc-lead-01", "POST", "/tasks", { title: "Spoof", brand_id: sb, assignee_id: thao, creator_id: mgmt }, { "idempotency-key": key("spoof") })).status).toBe(400);
+    expect((await q("select count(*)::int n from tasks where title in ('No key','To SEO','Mine','Wrong brand','Spoof')"))[0].n).toBe(0);
+  });
+});
+
+describe("Thao's own tasks", () => {
+  let mine: any, notMine: any;
+  beforeEach(async () => {
+    mine = (await cc("cc-lead-01", "POST", "/tasks", { title: "Thao task " + Math.random(), brand_id: sb, assignee_id: thao, due_date: "2030-02-01" }, { "idempotency-key": key("m" + Math.random().toString(36).slice(2, 10)) })).body.task;
+    notMine = (await cc("cc-lead-01", "POST", "/tasks", { title: "Mai task " + Math.random(), brand_id: sb, assignee_id: mai }, { "idempotency-key": key("n" + Math.random().toString(36).slice(2, 10)) })).body.task;
+  });
+  it("edits her task, changes the deadline and marks it done and not done", async () => {
+    const e = await cc("cc-thao-01", "PATCH", `/tasks/${mine.id}`, { version: mine.version, due_date: "2030-02-15", title: "Renamed by Thao" });
+    expect(e.status).toBe(200);
+    expect(e.body.task).toMatchObject({ due_date: "2030-02-15", title: "Renamed by Thao", actions: { edit: true, complete: true, reassign: false } });
+    const d = await cc("cc-thao-01", "POST", `/tasks/${mine.id}/completion`, { done: true, version: e.body.task.version });
+    expect(d.body.task.status).toBe("done");
+    const u = await cc("cc-thao-01", "POST", `/tasks/${mine.id}/completion`, { done: false, version: d.body.task.version });
+    expect(u.body.task.status).toBe("open");
+    const h = await q("select actor_id, action from task_history where task_id = $1 order by id", [mine.id]);
+    expect(h.map((x) => x.action)).toEqual(["created", "edited", "completed", "reopened"]);
+    expect(h.slice(1).every((x) => x.actor_id === thao)).toBe(true);
+  });
+  it("cannot read or change someone else's task by changing the id", async () => {
+    expect((await cc("cc-thao-01", "GET", `/tasks/${notMine.id}`)).status).toBe(404);
+    expect((await cc("cc-thao-01", "PATCH", `/tasks/${notMine.id}`, { version: notMine.version, due_date: "2031-01-01" })).status).toBe(404);
+    expect((await cc("cc-thao-01", "POST", `/tasks/${notMine.id}/completion`, { done: true, version: notMine.version })).status).toBe(404);
+    expect((await q("select due_date, completed_on from tasks where id = $1", [notMine.id]))[0]).toEqual({ due_date: null, completed_on: null });
+  });
+  it("cannot reassign, delete or change brand", async () => {
+    expect((await cc("cc-thao-01", "PATCH", `/tasks/${mine.id}`, { version: mine.version, assignee_id: mai })).status).toBe(400);
+    expect((await cc("cc-thao-01", "PATCH", `/tasks/${mine.id}`, { version: mine.version, brand_id: other })).status).toBe(400);
+    expect((await cc("cc-thao-01", "DELETE", `/tasks/${mine.id}`)).status).toBe(405);
+    expect((await q("select assignee_id, deleted_at from tasks where id = $1", [mine.id]))[0]).toEqual({ assignee_id: thao, deleted_at: null });
+  });
+  it("a stale version is refused instead of overwriting another change", async () => {
+    const lead1 = await cc("cc-lead-01", "PATCH", `/tasks/${mine.id}`, { version: mine.version, title: "Lead's title" });
+    expect(lead1.status).toBe(200);
+    const stale = await cc("cc-thao-01", "PATCH", `/tasks/${mine.id}`, { version: mine.version, title: "Thao's title" });
+    expect(stale.status).toBe(409);
+    expect((await q("select title from tasks where id = $1", [mine.id]))[0].title).toBe("Lead's title");
+  });
+  it("reassignment removes her access at once", async () => {
+    const r = await cc("cc-lead-01", "PATCH", `/tasks/${mine.id}`, { version: mine.version, assignee_id: mai });
+    expect(r.status).toBe(200);
+    expect(r.body.task.assignee.id).toBe(mai);
+    expect((await cc("cc-thao-01", "GET", `/tasks/${mine.id}`)).status).toBe(404);
+    expect((await cc("cc-thao-01", "PATCH", `/tasks/${mine.id}`, { version: r.body.task.version, due_date: "2031-01-01" })).status).toBe(404);
+    expect((await cc("cc-mai-001", "GET", `/tasks/${mine.id}`)).status).toBe(200);
+    const au = await q("select action from audit_events where target_id = $1 order by id", [mine.id]);
+    expect(au.map((x) => x.action)).toContain("cc_task_reassigned");
+  });
+  it("completes one occurrence of her repeating task", async () => {
+    const rep = (await cc("cc-lead-01", "POST", "/tasks", { title: "Daily stories", brand_id: sb, assignee_id: thao, type: "routine", due_date: "2026-01-01", recurrence: "daily" }, { "idempotency-key": key("daily") })).body.task;
+    const occ = rep.occurrence.date;
+    const d = await cc("cc-thao-01", "POST", `/tasks/${rep.id}/completion`, { done: true, occurrence_date: occ });
+    expect(d.status).toBe(200);
+    expect((await q("select count(*)::int n from task_occurrences where task_id = $1 and occurrence_date = $2", [rep.id, occ]))[0].n).toBe(1);
+  });
+});
+
+describe("management and the Marketing lead", () => {
+  it("edit and reassign only Marketing tasks, only to Marketing members, and do not complete", async () => {
+    const seoTask = await task(admin, { title: "SEO only", brand_id: sb, assignee_id: outsider });
+    expect((await cc("cc-lead-01", "GET", `/tasks/${seoTask.id}`)).status).toBe(404);
+    expect((await cc("cc-mgmt-01", "PATCH", `/tasks/${seoTask.id}`, { version: seoTask.version, assignee_id: thao })).status).toBe(404);
+    const t = (await cc("cc-mgmt-01", "POST", "/tasks", { title: "Plan the launch", brand_id: sb, assignee_id: lead }, { "idempotency-key": key("mg1") })).body.task;
+    expect((await cc("cc-mgmt-01", "PATCH", `/tasks/${t.id}`, { version: t.version, assignee_id: outsider })).status).toBe(403);
+    expect((await q("select assignee_id from tasks where id = $1", [t.id]))[0].assignee_id).toBe(lead);
+    const r = await cc("cc-mgmt-01", "PATCH", `/tasks/${t.id}`, { version: t.version, assignee_id: thao, due_date: "2030-03-01" });
+    expect(r.status).toBe(200);
+    expect(r.body.task).toMatchObject({ assignee: { id: thao }, due_date: "2030-03-01" });
+    expect((await cc("cc-mgmt-01", "POST", `/tasks/${t.id}/completion`, { done: true, version: r.body.task.version })).status).toBe(403);
+    const h = await q("select actor_id, action from task_history where task_id = $1 order by id", [t.id]);
+    expect(h.map((x) => [x.actor_id, x.action])).toEqual([[mgmt, "created"], [mgmt, "reassigned"]]);
+  });
+  it("a task reassigned out of Marketing in Task Tracker is no longer reachable", async () => {
+    const t = (await cc("cc-lead-01", "POST", "/tasks", { title: "Moves out", brand_id: sb, assignee_id: mai }, { "idempotency-key": key("out") })).body.task;
+    const moved = await (await import("./helpers")).call(admin, "PATCH", `/tasks/${t.id}`, { version: t.version, assignee_id: outsider });
+    expect(moved.status).toBe(200);
+    expect((await cc("cc-lead-01", "PATCH", `/tasks/${t.id}`, { version: moved.body.task.version, title: "x" })).status).toBe(404);
+  });
+});

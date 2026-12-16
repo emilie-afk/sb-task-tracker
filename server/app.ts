@@ -1,4 +1,5 @@
-// Private API under /api/*. Everything except sign-in, the reporting endpoint and the read-only API needs a valid server session.
+// Private API under /api/*. Everything except sign-in, the reporting endpoint, the read-only API and the Command Center
+// task integration needs a valid server session.
 // Order of checks for each request:
 //   1. sign-in routes (no session) and the reporting endpoint (its own credential only)
 //   2. session lookup (fails closed on database errors)
@@ -13,6 +14,7 @@ import { handleReporting } from "./reporting";
 import { handleReadonly } from "./readonlyApi";
 import { handlePlanning } from "./planning";
 import { handleSlackIntake } from "./slackIntake";
+import { handleCommandCenter } from "./commandCenter";
 import { registerTasks } from "./routes/tasks";
 import { registerWeek } from "./routes/week";
 import { registerPeople } from "./routes/people";
@@ -53,6 +55,8 @@ export function createApp() {
       if (path.startsWith("/reporting/")) return await handleReporting(req, path);
       if (path.startsWith("/planning/")) return await handlePlanning(req, path);
       if (path.startsWith("/slack-intake/")) return await handleSlackIntake(req, path);
+      // Command Center task integration: its own credential and an explicit account mapping, never a session (server/commandCenter.ts).
+      if (path === "/command-center/v1" || path.startsWith("/command-center/v1/")) return await handleCommandCenter(req, path);
 
       const session = await readSession(req);
       const mutation = !["GET", "HEAD"].includes(req.method);

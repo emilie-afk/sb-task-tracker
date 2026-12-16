@@ -30,7 +30,13 @@ export type Session = {
   /** Brands this person may read. Administrators and Management: every brand (`all`). Staff: assigned only. */
   brandIds: Set<string>;
   allBrands: boolean;
+  /**
+   * Set only for requests from the Command Center task integration (server/commandCenter.ts): what this mapped
+   * person may do there and who counts as Marketing. Never set from a browser session.
+   */
+  integration?: IntegrationScope;
 };
+export type IntegrationScope = { kind: "command_center"; capability: "management" | "marketing_lead" | "self"; members: ReadonlySet<string> };
 
 export const SESSION_HOURS = 12;
 const STATE_MINUTES = 10;

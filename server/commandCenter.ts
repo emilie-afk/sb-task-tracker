@@ -1,0 +1,237 @@
+// Command Center task integration (Command Center server -> Task Tracker). Server-to-server only.
+//
+//   GET   /api/command-center/v1/context                  who the acting person is here, what they may do, the Marketing team
+//   GET   /api/command-center/v1/tasks/:id                one Marketing task the acting person may act on (with its version)
+//   POST  /api/command-center/v1/tasks                    create a Marketing task (Idempotency-Key header required)
+//   PATCH /api/command-center/v1/tasks/:id                edit / reschedule / reassign (version required)
+//   POST  /api/command-center/v1/tasks/:id/completion     mark done or not done (the editor's completion rules)
+//
+//   Authorization: Bearer <COMMAND_CENTER_TASKS_TOKEN>   (separate from the read-only reporting token)
+//   X-Command-Center-Actor: <the signed-in Command Center account id>
+//
+// - Off unless COMMAND_CENTER_TASKS_ENABLED is exactly "true". Its own credential (32+ characters, plus
+//   COMMAND_CENTER_TASKS_TOKEN_NEXT during a rotation), compared in constant time. A credential equal to another
+//   secret of this app answers 503 for this integration only. Human sessions and cookies are never read here.
+// - Identity: the Command Center server names its signed-in account; that account must appear in the explicit
+//   mapping COMMAND_CENTER_TASK_ACTORS (server-side setting), which names the Task Tracker person it acts as and
+//   what they may do. An unmapped account, an archived person or a person whose role does not fit the capability is
+//   refused. Nothing in a request body can name the actor, their role or the Marketing team.
+//     { "members": ["<task tracker user id>", ...],                         who counts as Marketing (staff accounts)
+//       "actors":  { "<command center account id>": { "user": "<task tracker user id>",
+//                                                     "capability": "management" | "marketing_lead" | "self" } } }
+// - Capabilities:
+//     management, marketing_lead   create Marketing tasks, edit them, reassign them between Marketing members.
+//                                  Only tasks whose CURRENT assignee is a Marketing member, only Marketing members
+//                                  as assignees. No completion, deletion, brand or KPI changes.
+//     self                         the person's own current tasks, with this app's existing staff rules: edit the
+//                                  fields staff may edit (title, note, type, due date, repeat), mark done / not done.
+//                                  No creation, reassignment or deletion.
+// - Every change runs through the task editor's own handlers and checks (the same validation, assignment,
+//   recurrence, completion and version rules, under a row lock). task_history records the mapped person as the
+//   actor; audit_events records that the change came from the Command Center.
+import { createHash, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import { one, query, tx } from "./db";
+import { HttpError, json, readJson, badRequest, forbidden, errorResponse } from "./http";
+import { hit, clientKey, accountKey, RATE } from "./rateLimit";
+import { parse, uuid, isoDate, line, text, taskType, rule, weekdays, version, UUID_RE } from "./validate";
+import { prepareCreate, insertTask, loadTask } from "./routes/tasks";
+import { canEditTask } from "./policy";
+import { audit } from "./audit";
+import { appOrigin } from "./config";
+import type { Session, IntegrationScope } from "./auth";
+
+const PREFIX = "/command-center/v1";
+const ACTOR_HEADER = "x-command-center-actor";
+const ACTOR_RE = /^[A-Za-z0-9_-]{4,64}$/;
+const KEY_RE = /^[A-Za-z0-9_-]{16,80}$/;
+const MIN_TOKEN = 32;
+const OTHER_SECRETS = ["APP_SECRET", "GOOGLE_CLIENT_SECRET", "READONLY_API_TOKEN", "READONLY_API_TOKEN_NEXT"];
+type Capability = IntegrationScope["capability"];
+type Mapping = { members: Set<string>; actors: Map<string, { user: string; capability: Capability }> };
+
+const sha = (v: string) => createHash("sha256").update(v).digest();
+function sameSecret(a: string, b: string) { return timingSafeEqual(sha(a), sha(b)); }
+
+/** The mapping from the server setting. Any malformed entry makes the whole integration fail closed. */
+export function readMapping(raw: string | undefined): Mapping | null {
+  if (!raw) return null;
+  let doc: any;
+  try { doc = JSON.parse(raw); } catch { return null; }
+  if (!doc || typeof doc !== "object" || !Array.isArray(doc.members) || !doc.actors || typeof doc.actors !== "object") return null;
+  const members = new Set<string>();
+  for (const m of doc.members) { if (typeof m !== "string" || !UUID_RE.test(m)) return null; members.add(m); }
+  const actors = new Map<string, { user: string; capability: Capability }>();
+  for (const [k, v] of Object.entries<any>(doc.actors)) {
+    if (!ACTOR_RE.test(k) || !v || typeof v.user !== "string" || !UUID_RE.test(v.user) || !["management", "marketing_lead", "self"].includes(v.capability)) return null;
+    actors.set(k, { user: v.user, capability: v.capability });
+  }
+  return { members, actors };
+}
+
+/** Credential, switch and mapping. Throws the answer for any failure. */
+async function authenticate(req: Request): Promise<{ session: Session; capability: Capability; mapping: Mapping; ccActor: string }> {
+  const env = process.env;
+  if (env.COMMAND_CENTER_TASKS_ENABLED !== "true") throw new HttpError(503, "integration_disabled", "The Command Center task integration is switched off.");
+  const tokens = [env.COMMAND_CENTER_TASKS_TOKEN, env.COMMAND_CENTER_TASKS_TOKEN_NEXT].filter((t): t is string => !!t && t.length >= MIN_TOKEN);
+  const mapping = readMapping(env.COMMAND_CENTER_TASK_ACTORS);
+  if (!tokens.length || !mapping) throw new HttpError(503, "integration_misconfigured", "The Command Center task integration is not configured.");
+  for (const t of tokens) for (const k of OTHER_SECRETS) if (env[k] && sameSecret(t, env[k]!)) throw new HttpError(503, "integration_misconfigured", "The Command Center task integration is not configured.");
+  const m = /^Bearer ([^\s]{1,300})$/.exec(req.headers.get("authorization") ?? "");
+  let ok = false;
+  if (m) for (const t of tokens) if (sameSecret(m[1], t)) ok = true;
+  if (!ok) {
+    await hit({ bucket: `cc-fail:${clientKey(req)}`, ...RATE.reportingAuthFail });
+    throw new HttpError(401, "unauthorized", "Invalid integration credential.");
+  }
+  const ccActor = req.headers.get(ACTOR_HEADER) ?? "";
+  const mapped = ACTOR_RE.test(ccActor) ? mapping.actors.get(ccActor) : undefined;
+  if (!mapped) throw new HttpError(403, "actor_not_mapped", "This Command Center account is not linked to a Task Tracker person.");
+  const u = await one<any>("select id, email, display_name, role, status from users where id = $1", [mapped.user]);
+  if (!u || u.status !== "active") throw new HttpError(403, "actor_not_permitted", "The linked Task Tracker person is not active.");
+  const fits = mapped.capability === "management" ? ["management", "administrator"].includes(u.role)
+    : mapped.capability === "marketing_lead" ? u.role === "staff" && mapping.members.has(u.id)
+    : u.role === "staff" && mapping.members.has(u.id);
+  if (!fits) throw new HttpError(403, "actor_not_permitted", "The linked Task Tracker person's role does not allow this capability.");
+  const integration: IntegrationScope = { kind: "command_center", capability: mapped.capability, members: mapping.members };
+  let session: Session;
+  if (mapped.capability === "self") {
+    // The person's own permissions, exactly as when they use the task editor: staff, their assigned brands.
+    const brands = await query<{ brand_id: string }>("select brand_id from user_brand_access where user_id = $1", [u.id]);
+    session = { sessionId: "command-center", userId: u.id, email: u.email, displayName: u.display_name, role: "staff", brandIds: new Set(brands.map((b) => b.brand_id)), allBrands: false, integration };
+  } else {
+    // Task-editor powers, narrowed by `integration` (policy.ts) to Marketing tasks and Marketing assignees.
+    session = { sessionId: "command-center", userId: u.id, email: u.email, displayName: u.display_name, role: "administrator", brandIds: new Set(), allBrands: true, integration };
+  }
+  return { session, capability: mapped.capability, mapping, ccActor };
+}
+
+/** May this actor see and act on this task at all? Same answer as "not found" otherwise. */
+function inScope(capability: Capability, mapping: Mapping, userId: string, t: { assignee: { id: string } }) {
+  return capability === "self" ? t.assignee.id === userId : mapping.members.has(t.assignee.id);
+}
+
+function view(capability: Capability, s: Session, t: any) {
+  return {
+    id: t.id, version: t.version, title: t.title, note: t.note ?? null, type: t.type,
+    brand: t.brand ? { id: t.brand.id, name: t.brand.name, archived: !!t.brand.archived } : null,
+    assignee: { id: t.assignee.id, name: t.assignee.name, archived: !!t.assignee.archived },
+    due_date: t.due_date ?? null, recurrence: t.recurrence ?? null, recurrence_days: t.recurrence_days ?? null, recurrence_until: t.recurrence_until ?? null,
+    schedule: t.schedule ?? null, status: t.status, overdue: !!t.overdue, completed_on: t.completed_on ?? null,
+    occurrence: t.occurrence ? { date: t.occurrence.date, done: !!t.occurrence.done, overdue: !!t.occurrence.overdue, can_complete: !!t.occurrence.can_complete } : null,
+    actions: capability === "self"
+      ? { edit: canEditTask(s, { assignee_id: t.assignee.id, brand_id: t.brand?.id ?? null }) && t.status !== "closed", complete: !!t.can_complete, reassign: false }
+      : { edit: t.status !== "closed", complete: false, reassign: t.status !== "closed" },
+    open_url: `${appOrigin()}/#/tasks/${t.id}`,
+  };
+}
+
+async function scopedTask(capability: Capability, mapping: Mapping, s: Session, id: string) {
+  if (!UUID_RE.test(id)) throw new HttpError(404, "not_found", "Task not found.");
+  let t: any;
+  try { t = await loadTask(s, id); } catch (e) { if (e instanceof HttpError && e.status === 404) throw new HttpError(404, "not_found", "Task not found."); throw e; }
+  if (!inScope(capability, mapping, s.userId, t)) throw new HttpError(404, "not_found", "Task not found.");
+  return view(capability, s, t);
+}
+
+/** Runs one of the task editor's own handlers with the integration session (its checks, its transaction). */
+async function viaEditor(method: string, path: string, s: Session, body: unknown) {
+  const { buildRouter } = await import("./app");
+  const found = buildRouter().match(method, path);
+  if (!found || found === "method" || !found.route.roles.includes(s.role)) throw new HttpError(404, "not_found", "No such endpoint.");
+  const url = new URL(`${appOrigin()}/api${path}`);
+  const req = new Request(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return found.route.h({ req, url, params: found.params, session: s }) as Promise<any>;
+}
+
+const schedule = {
+  due_date: isoDate.nullable().optional(), recurrence: rule.nullable().optional(), recurrence_days: weekdays.nullable().optional(), recurrence_until: isoDate.nullable().optional(),
+};
+const createSchema = z.object({ title: line(300), brand_id: uuid, assignee_id: uuid, type: taskType.default("adhoc"), note: text(2000).nullable().optional(), ...schedule }).strict();
+const selfPatch = z.object({ version, title: line(300).optional(), note: text(2000).nullable().optional(), type: taskType.optional(), ...schedule }).strict();
+const leadPatch = selfPatch.extend({ assignee_id: uuid.optional() }).strict();
+const completionSchema = z.object({ done: z.boolean(), occurrence_date: isoDate.optional(), version: version.optional() }).strict();
+
+async function record(s: Session, ccActor: string, capability: Capability, action: string, taskId: string, details: Record<string, unknown> = {}) {
+  await audit(null, s.userId, action, "task", taskId, { via: "command_center", command_center_account: ccActor, capability, ...details }, "command_center");
+}
+
+export async function handleCommandCenter(req: Request, path: string): Promise<Response> {
+  try {
+    const sub = path.slice(PREFIX.length) || "/";
+    const { session: s, capability, mapping, ccActor } = await authenticate(req);
+    const write = !["GET", "HEAD"].includes(req.method);
+    if (write) await hit({ bucket: `cc-writes:${accountKey(s.userId)}`, ...RATE.writes });
+
+    if (sub === "/context" && req.method === "GET") {
+      const ids = capability === "self" ? [s.userId] : [...mapping.members];
+      const people = await query<any>(
+        `select u.id, u.display_name name, coalesce(json_agg(json_build_object('id', b.id, 'name', b.display_name) order by lower(b.display_name))
+                  filter (where b.id is not null), '[]') brands
+           from users u left join user_brand_access a on a.user_id = u.id left join brands b on b.id = a.brand_id and b.status = 'active'
+          where u.id = any($1::uuid[]) and u.status = 'active' and u.role = 'staff' group by u.id order by lower(u.display_name)`, [ids]);
+      return json({
+        actor: { user_id: s.userId, name: s.displayName, capability },
+        can: capability === "self" ? { create: false, edit: true, reassign: false, complete: true } : { create: true, edit: true, reassign: true, complete: false },
+        members: people.map((p) => ({ id: p.id, name: p.name, brands: p.brands })),
+      });
+    }
+
+    const one_ = /^\/tasks\/([^/]+)$/.exec(sub);
+    if (one_ && req.method === "GET") return json({ task: await scopedTask(capability, mapping, s, one_[1]) });
+
+    if (sub === "/tasks" && req.method === "POST") {
+      if (capability === "self") throw forbidden("Creating tasks here is for management and the Marketing lead.");
+      const key = req.headers.get("idempotency-key") ?? "";
+      if (!KEY_RE.test(key)) throw badRequest("An Idempotency-Key header (16-80 letters, digits, - or _) is required.");
+      const b = parse(createSchema, await readJson(req));
+      const hash = sha(JSON.stringify([s.userId, b.title, b.brand_id, b.assignee_id, b.type, b.note ?? null, b.due_date ?? null, b.recurrence ?? null, b.recurrence_days ?? null, b.recurrence_until ?? null]));
+      const out = await tx(async (c) => {
+        // A concurrent request with the same key waits here until the first one commits, then sees its row.
+        const ins = await c.query("insert into command_center_requests (idempotency_key, actor_user_id, request_hash) values ($1,$2,$3) on conflict do nothing", [key, s.userId, hash]);
+        if (!ins.rowCount) {
+          const prev = (await c.query("select actor_user_id, request_hash, task_id from command_center_requests where idempotency_key = $1", [key])).rows[0];
+          if (!prev || prev.actor_user_id !== s.userId || !Buffer.from(prev.request_hash).equals(hash))
+            throw new HttpError(409, "idempotency_mismatch", "This request key was already used for a different request.");
+          return { id: prev.task_id as string, replay: true };
+        }
+        const id = await insertTask(c, s, b.title, await prepareCreate(c, s, b as any), b);
+        await c.query("update command_center_requests set task_id = $2 where idempotency_key = $1", [key, id]);
+        return { id, replay: false };
+      });
+      if (!out.replay) await record(s, ccActor, capability, "cc_task_created", out.id, { assignee_id: b.assignee_id });
+      // A replayed key answers with the task as it is now (it may have been edited or reassigned since).
+      let task: any = null;
+      try { task = await scopedTask(capability, mapping, s, out.id); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+      return json({ id: out.id, replay: out.replay, task }, out.replay ? 200 : 201);
+    }
+
+    if (one_ && req.method === "PATCH") {
+      const body = await readJson(req);
+      const b = capability === "self" ? parse(selfPatch, body) : parse(leadPatch, body);
+      await scopedTask(capability, mapping, s, one_[1]); // 404 outside the actor's scope; the editor re-checks under lock
+      const out = await viaEditor("PATCH", `/tasks/${one_[1]}`, s, b);
+      const reassigned = "assignee_id" in b && b.assignee_id !== undefined;
+      await record(s, ccActor, capability, reassigned ? "cc_task_reassigned" : "cc_task_edited", out.id, { fields: Object.keys(b).filter((k) => k !== "version") });
+      let task: any = null;
+      try { task = await scopedTask(capability, mapping, s, out.id); } catch (e) { if (!(e instanceof HttpError && e.status === 404)) throw e; }
+      // After a reassignment away from a "self" actor the task is no longer theirs: task is null.
+      return json({ id: out.id, split_from: out.split_from ?? null, notices: out.notices ?? [], task });
+    }
+
+    const done = /^\/tasks\/([^/]+)\/completion$/.exec(sub);
+    if (done && req.method === "POST") {
+      if (capability !== "self") throw forbidden("Completion is done by the person who holds the task.");
+      const b = parse(completionSchema, await readJson(req));
+      await scopedTask(capability, mapping, s, done[1]);
+      await viaEditor("POST", `/tasks/${done[1]}/completion`, s, b);
+      await record(s, ccActor, capability, b.done ? "cc_task_completed" : "cc_task_reopened", done[1], b.occurrence_date ? { occurrence_date: b.occurrence_date } : {});
+      return json({ task: await scopedTask(capability, mapping, s, done[1]) });
+    }
+
+    if (sub === "/tasks" || one_ || done || sub === "/context") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+    throw new HttpError(404, "not_found", "No such endpoint.");
+  } catch (e) {
+    return errorResponse(e);
+  }
+}
