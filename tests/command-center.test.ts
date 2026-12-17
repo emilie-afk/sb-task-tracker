@@ -264,20 +264,20 @@ describe("actor-scoped task list (live permissions, nothing cached)", () => {
 });
 
 describe("completed-work feed for Command Center Log work", () => {
-  // Completions are read from task_history once settled (20 s). Tests age the history instead of waiting.
-  const settle = () => q("update task_history set at = at - interval '1 minute' where at > now() - interval '1 minute'");
-  const feed = async (qs: string) => { await settle(); return cc(null, "GET", `/work-log?${qs}`); };
-  const head = async () => (await feed("after=0&limit=1000")).body.next_after as string;
+  const feed = (qs: string) => cc(null, "GET", `/work-log?${qs}`);
+  const head = async () => { let c = ""; for (;;) { const r = await feed(`after=${c}&limit=1000`); c = r.body.next_after; if (!r.body.has_more) return c; } };
   let thaoCookie: Who;
   beforeAll(async () => { thaoCookie = await login(thao); });
 
   it("needs the credential only (no actor), is read-only and off when switched off", async () => {
-    expect((await cc(null, "GET", "/work-log?after=0")).status).toBe(200);
-    const none = await app(new Request(`${ORIGIN}/api/command-center/v1/work-log?after=0`));
+    expect((await cc(null, "GET", "/work-log?after=")).status).toBe(200);
+    const none = await app(new Request(`${ORIGIN}/api/command-center/v1/work-log?after=`));
     expect(none.status).toBe(401);
-    expect((await cc(null, "POST", "/work-log?after=0", {})).status).toBe(405);
+    expect((await cc(null, "POST", "/work-log?after=", {})).status).toBe(405);
+    expect((await cc(null, "GET", "/work-log?after=12")).status).toBe(400);
+    expect((await cc(null, "GET", "/work-log?from=2026-12-01&page=x")).status).toBe(400);
     process.env.COMMAND_CENTER_TASKS_ENABLED = "false";
-    expect((await cc(null, "GET", "/work-log?after=0")).status).toBe(503);
+    expect((await cc(null, "GET", "/work-log?after=")).status).toBe(503);
   });
 
   it("a completion made directly in Task Tracker appears once, keyed by task id; reopening and completing again update the same key", async () => {
@@ -294,7 +294,6 @@ describe("completed-work feed for Command Center Log work", () => {
     // the same cursor again gives the same answer (retries are safe); the next cursor gives nothing new
     expect((await feed(`after=${start}`)).body.items.filter((i: any) => i.task_id === t.id)).toEqual(mine);
     expect((await feed(`after=${a.body.next_after}`)).body.items.filter((i: any) => i.task_id === t.id)).toEqual([]);
-
     const r = await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: false, version: d.body.task.version });
     const b = await feed(`after=${a.body.next_after}`);
     expect(b.body.items.filter((i: any) => i.task_id === t.id)).toEqual([expect.objectContaining({ key: t.id, in_scope: true, done: false, completed_on: null })]);
@@ -303,13 +302,35 @@ describe("completed-work feed for Command Center Log work", () => {
     expect(c.body.items.filter((i: any) => i.task_id === t.id)).toEqual([expect.objectContaining({ key: t.id, done: true })]);
   });
 
-  it("entries that have not settled are left for the next read", async () => {
+  it("a change committed late, with a lower row id, is never skipped: the cursor waits for running transactions", async () => {
     const start = await head();
-    const t = await task(admin, { title: "Feed: unsettled", brand_id: sb, assignee_id: thao });
-    await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
-    const early = await cc(null, "GET", `/work-log?after=${start}`); // no settle()
-    expect(early.body.items.filter((i: any) => i.task_id === t.id)).toEqual([]);
-    expect((await feed(`after=${early.body.next_after}`)).body.items.filter((i: any) => i.task_id === t.id)).toHaveLength(1);
+    const slow = await task(admin, { title: "Feed: slow reopening", brand_id: sb, assignee_id: thao });
+    const slowDone = await call(thaoCookie, "POST", `/tasks/${slow.id}/completion`, { done: true, version: slow.version });
+    const fast = await task(admin, { title: "Feed: fast completion", brand_id: sb, assignee_id: thao });
+    const mid = await head();
+    // Transaction A writes a history row for "slow" first (lower id) but does not commit yet. (It writes history only:
+    // task updates queue on the reporting trigger's counter row, so they cannot interleave like this.)
+    const pg = (await import("pg")).default;
+    const a = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL }); await a.connect(); // a separate writer, outside the app's pool
+    try {
+      await a.query("begin");
+      await a.query("insert into task_history (task_id, actor_id, action) values ($1,$2,'reopened')", [slow.id, thao]);
+      const aRow = (await a.query("select max(id)::text id from task_history")).rows[0].id;
+      // Transaction B completes "fast" and commits (higher id).
+      const fd = await call(thaoCookie, "POST", `/tasks/${fast.id}/completion`, { done: true, version: fast.version });
+      expect(fd.status).toBe(200);
+      const fastRow = (await q("select max(id)::text id from task_history where task_id = $1", [fast.id]))[0].id;
+      expect(BigInt(aRow)).toBeLessThan(BigInt(fastRow)); // A's row has the lower id but commits later
+      const held = await feed(`after=${mid}`);
+      expect(held.body.items.map((i: any) => i.task_id)).not.toContain(fast.id); // held behind the running transaction
+      expect(held.body.items.map((i: any) => i.task_id)).not.toContain(slow.id);
+      await a.query("commit");
+      const after = await feed(`after=${held.body.next_after}`);
+      expect(after.body.items.find((i: any) => i.task_id === slow.id)).toMatchObject({ in_scope: true, key: slow.id });
+      expect(after.body.items.find((i: any) => i.task_id === fast.id)).toMatchObject({ done: true });
+    } finally { await a.end(); }
+    expect(slowDone.status).toBe(200);
+    expect(start).toBeTruthy();
   });
 
   it("each occurrence of a repeating task is its own key (task id + occurrence date)", async () => {
@@ -354,14 +375,30 @@ describe("completed-work feed for Command Center Log work", () => {
     expect(after.body.items.find((i: any) => i.task_id === gone.id)).toMatchObject({ in_scope: false });
   });
 
-  it("reconciliation lists every Marketing completion since a date, and refuses long windows", async () => {
-    const t = await task(admin, { title: "Feed: reconcile", brand_id: sb, assignee_id: mai });
-    await call(admin, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
+  it("reconciliation is paged in key order with no gaps between pages, and refuses long windows", async () => {
     const today = (await q("select (now() at time zone 'Asia/Ho_Chi_Minh')::date::text d"))[0].d as string;
-    const r = await feed(`from=${today}`);
-    expect(r.body).toMatchObject({ mode: "reconcile", complete: true });
-    expect(r.body.items.find((i: any) => i.task_id === t.id)).toMatchObject({ done: true, owner_id: mai });
-    expect(r.body.items.every((i: any) => i.in_scope && i.done)).toBe(true);
+    for (let i = 0; i < 5; i++) {
+      const t = await task(admin, { title: `Feed: reconcile ${i}`, brand_id: sb, assignee_id: mai });
+      await call(admin, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
+    }
+    const all = await feed(`from=${today}&limit=1000`);
+    expect(all.body).toMatchObject({ mode: "reconcile", has_more: false, next_page: null, range_start: null, range_end: null });
+    expect(all.body.cursor).toMatch(/^\d+\.0$/);
+    const want = all.body.items.map((i: any) => i.key);
+    expect(want.length).toBeGreaterThanOrEqual(5);
+    expect(all.body.items.every((i: any) => i.in_scope && i.done)).toBe(true);
+    // the same set, read two keys at a time
+    const got: string[] = []; let page = ""; let pages = 0; let lastEnd: string | null = null;
+    for (;;) {
+      const r = await feed(`from=${today}&limit=2${page ? `&page=${page}` : ""}`);
+      expect(r.body.range_start).toBe(page || null);
+      for (const i of r.body.items) { expect(!lastEnd || i.key > lastEnd).toBe(true); expect(!r.body.range_end || i.key <= r.body.range_end).toBe(true); got.push(i.key); }
+      pages++;
+      if (!r.body.has_more) break;
+      lastEnd = page = r.body.next_page;
+    }
+    expect(pages).toBeGreaterThan(1);
+    expect(got).toEqual(want);
     expect((await cc(null, "GET", "/work-log?from=2020-01-01")).status).toBe(400);
   });
 });
