@@ -5,7 +5,7 @@ import type { Router, Ctx } from "../router";
 import { ALL, EDITORS } from "../router";
 import { query, one, tx } from "../db";
 import { HttpError, badRequest, forbidden, readJson } from "../http";
-import { isAdmin, taskReadScope, assertCanEditTask, STAFF_TASK_FIELDS, canReadBrand } from "../policy";
+import { isAdmin, taskReadScope, assertCanEditTask, assertIntegrationAssignee, assertIntegrationBrand, STAFF_TASK_FIELDS, canReadBrand } from "../policy";
 import { parse, uuid, isoDate, version, line, text, taskType, rule, weekdays, qp, UUID_RE } from "../validate";
 import { todayVN, addDays, isIsoDate, isoWeekday } from "../../shared/dates";
 import { isSeriesOccurrence, seriesOccurrences, normaliseDays, scheduleText } from "../../shared/recurrence";
@@ -138,6 +138,8 @@ export async function prepareCreate(c: any, s: Session, b: z.infer<typeof create
     if (assignee !== s.userId) throw forbidden("Staff can create tasks only for themselves.");
     if (!b.brand_id || !s.brandIds.has(b.brand_id)) throw forbidden("Choose one of your assigned brands.");
   }
+  assertIntegrationAssignee(s, assignee);
+  assertIntegrationBrand(s, b.brand_id);
   if (b.brand_id) await assertBrandOpen(c, b.brand_id);
   await assertAssignable(c, assignee, b.brand_id);
   if (b.recurrence && !b.due_date) throw badRequest("A repeating task needs a start date.");
@@ -270,6 +272,7 @@ export function registerTasks(r: Router) {
       const newAssignee = fields.assignee_id ?? t.assignee_id;
       if (brandChanging && newBrand) await assertBrandOpen(c, newBrand);
       if (!brandChanging && newAssignee !== t.assignee_id && t.brand_id) await assertBrandOpen(c, t.brand_id);
+      if (newAssignee !== t.assignee_id) assertIntegrationAssignee(s, newAssignee);
       if (brandChanging || newAssignee !== t.assignee_id) await assertAssignable(c, newAssignee, newBrand);
       let kpi = "kpi_id" in fields ? (fields.kpi_id ?? null) : t.kpi_id;
       if (kpi && !(await kpiCompatible(c, kpi, newBrand, newAssignee))) {
