@@ -6,6 +6,8 @@
 //   POST  /api/command-center/v1/tasks                    create a Marketing task (Idempotency-Key header required)
 //   PATCH /api/command-center/v1/tasks/:id                edit / reschedule / reassign (version required)
 //   POST  /api/command-center/v1/tasks/:id/completion     mark done or not done (the editor's completion rules)
+//   GET   /api/command-center/v1/work-log                 completed-work feed for Command Center "Log work" (read-only,
+//                                                          credential only; Marketing members' work only)
 //
 //   Authorization: Bearer <COMMAND_CENTER_TASKS_TOKEN>   (separate from the read-only reporting token)
 //   X-Command-Center-Actor: <the signed-in Command Center account id>
@@ -44,6 +46,8 @@ import { prepareCreate, insertTask, loadTask } from "./routes/tasks";
 import { canEditTask } from "./policy";
 import { audit } from "./audit";
 import { appOrigin } from "./config";
+import { ownerOn, loadAssignments } from "./ownership";
+import { addDays, todayVN, isIsoDate } from "../shared/dates";
 import type { Session, IntegrationScope } from "./auth";
 
 const PREFIX = "/command-center/v1";
@@ -75,7 +79,7 @@ export function readMapping(raw: string | undefined): Mapping | null {
 }
 
 /** Credential, switch and mapping. Throws the answer for any failure. */
-async function authenticate(req: Request): Promise<{ session: Session; capability: Capability; mapping: Mapping; ccActor: string }> {
+async function authenticateCredential(req: Request): Promise<Mapping> {
   const env = process.env;
   if (env.COMMAND_CENTER_TASKS_ENABLED !== "true") throw new HttpError(503, "integration_disabled", "The Command Center task integration is switched off.");
   const tokens = [env.COMMAND_CENTER_TASKS_TOKEN, env.COMMAND_CENTER_TASKS_TOKEN_NEXT].filter((t): t is string => !!t && t.length >= MIN_TOKEN);
@@ -89,6 +93,12 @@ async function authenticate(req: Request): Promise<{ session: Session; capabilit
     await hit({ bucket: `cc-fail:${clientKey(req)}`, ...RATE.reportingAuthFail });
     throw new HttpError(401, "unauthorized", "Invalid integration credential.");
   }
+  return mapping;
+}
+
+/** Credential, switch and mapping. Throws the answer for any failure. */
+async function authenticate(req: Request): Promise<{ session: Session; capability: Capability; mapping: Mapping; ccActor: string }> {
+  const mapping = await authenticateCredential(req);
   const ccActor = req.headers.get(ACTOR_HEADER) ?? "";
   const mapped = ACTOR_RE.test(ccActor) ? mapping.actors.get(ccActor) : undefined;
   if (!mapped) throw new HttpError(403, "actor_not_mapped", "This Command Center account is not linked to a Task Tracker person.");
@@ -167,9 +177,95 @@ async function record(s: Session, ccActor: string, capability: Capability, actio
   await audit(null, s.userId, action, "task", taskId, { via: "command_center", command_center_account: ccActor, capability, ...details }, "command_center");
 }
 
+// ------------------------------------------------------------------ completed-work feed (Command Center "Log work")
+// GET /work-log?after=<history id>          changes since the cursor (settled entries only)
+// GET /work-log?from=YYYY-MM-DD              reconciliation: every completion on or after the date (at most 62 days)
+// Read-only; the integration credential only, no actor. Each item is the CURRENT state of one unit of completed work:
+// a one-time task (key = task id) or one occurrence of a repeating task (key = task id + ":" + occurrence date).
+// Work owned by anyone outside the mapped Marketing members is answered as { key, in_scope: false } with no details,
+// so Command Center can withdraw an entry (for example after a reassignment) without learning anything else.
+const FEED_ACTIONS = ["completed", "reopened", "occurrence_completed", "occurrence_reopened", "completed_from_slack", "occurrence_completed_from_slack",
+  "edited", "reassigned", "deleted", "updated_from_slack"];
+const SETTLE = "20 seconds"; // entries younger than this may belong to transactions that have not committed yet
+
+type FeedItem = { key: string; task_id: string; occurrence_date: string | null; in_scope: boolean; done?: boolean; completed_on?: string | null;
+  completed_at?: string | null; title?: string; owner_id?: string; url?: string };
+
+async function feedItems(mapping: Mapping, wanted: { task_id: string; dates: Set<string> | "all-completed" | null }[]): Promise<FeedItem[]> {
+  const ids = [...new Set(wanted.map((w) => w.task_id))];
+  if (!ids.length) return [];
+  const tasks = new Map((await query<any>(
+    `select id, title, assignee_id, recurrence, completed_on::text completed_on, completed_at, deleted_at from tasks where id = any($1::uuid[])`, [ids])).map((t) => [t.id, t]));
+  const assigns = await loadAssignments(ids);
+  const occ = new Map<string, Map<string, any>>();
+  for (const o of await query<any>(
+    `select task_id, occurrence_date::text d, completed_on::text completed_on, completed_at from task_occurrences
+      where task_id = any($1::uuid[]) and occurrence_date >= $2::date`, [ids, addDays(todayVN(), -400)])) {
+    if (!occ.has(o.task_id)) occ.set(o.task_id, new Map());
+    occ.get(o.task_id)!.set(o.d, o);
+  }
+  const origin = appOrigin();
+  const out: FeedItem[] = [];
+  const push = (t: any, date: string | null, owner: string, row: { completed_on: string | null; completed_at: Date | null } | null) => {
+    const key = date ? `${t.id}:${date}` : t.id;
+    const inScope = !t.deleted_at && mapping.members.has(owner);
+    if (!inScope) { out.push({ key, task_id: t.id, occurrence_date: date, in_scope: false }); return; }
+    out.push({ key, task_id: t.id, occurrence_date: date, in_scope: true, done: !!row?.completed_on, completed_on: row?.completed_on ?? null,
+      completed_at: row?.completed_at ? new Date(row.completed_at).toISOString() : null, title: t.title, owner_id: owner, url: `${origin}/#/tasks/${t.id}` });
+  };
+  for (const w of wanted) {
+    const t = tasks.get(w.task_id); if (!t) continue;
+    if (!t.recurrence) { push(t, null, t.assignee_id, t.completed_on ? t : null); continue; }
+    const done = occ.get(t.id) ?? new Map();
+    const dates = w.dates === "all-completed" || w.dates === null ? new Set(done.keys()) : w.dates;
+    for (const d of dates) push(t, d, ownerOn(assigns.get(t.id) ?? [], d, t.assignee_id), done.get(d) ?? null);
+  }
+  return out;
+}
+
+async function workLogFeed(url: URL, mapping: Mapping) {
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 500, 1), 1000);
+  const from = url.searchParams.get("from");
+  const head = Number((await one<{ id: string | null }>(`select max(id)::text id from task_history where at < now() - interval '${SETTLE}'`))?.id ?? 0);
+  if (from !== null) {
+    if (!isIsoDate(from) || from < addDays(todayVN(), -62)) throw badRequest("from must be a date within the last 62 days.");
+    const ones = await query<{ id: string }>(`select id from tasks where recurrence is null and deleted_at is null and completed_on >= $1::date
+      and assignee_id = any($2::uuid[]) order by completed_on, id limit $3`, [from, [...mapping.members], limit + 1]);
+    const recs = await query<{ task_id: string; d: string }>(`select o.task_id, o.occurrence_date::text d from task_occurrences o join tasks t on t.id = o.task_id
+      where t.deleted_at is null and o.completed_on >= $1::date order by o.completed_on, o.task_id limit $2`, [from, limit * 4 + 1]);
+    const truncated = ones.length > limit || recs.length > limit * 4;
+    const byTask = new Map<string, Set<string>>();
+    for (const r of recs.slice(0, limit * 4)) { if (!byTask.has(r.task_id)) byTask.set(r.task_id, new Set()); byTask.get(r.task_id)!.add(r.d); }
+    const items = (await feedItems(mapping, [...ones.slice(0, limit).map((r) => ({ task_id: r.id, dates: null })), ...[...byTask].map(([task_id, dates]) => ({ task_id, dates }))]))
+      .filter((i) => i.in_scope && i.done && (i.completed_on ?? "") >= from);
+    return json({ mode: "reconcile", from, items, complete: !truncated, cursor: String(head), read_at: new Date().toISOString() });
+  }
+  const after = Number(url.searchParams.get("after") ?? "0");
+  if (!Number.isSafeInteger(after) || after < 0) throw badRequest("after must be a history position.");
+  const rows = await query<{ id: string; task_id: string; action: string; d: string | null }>(
+    `select id::text id, task_id, action, changes->>'occurrence_date' d from task_history
+      where id > $1 and id <= $2 and action = any($3::text[]) order by id limit $4`, [after, head, FEED_ACTIONS, limit + 1]);
+  const more = rows.length > limit;
+  const page = rows.slice(0, limit);
+  const want = new Map<string, Set<string> | "all-completed" | null>();
+  for (const r of page) {
+    const cur = want.get(r.task_id);
+    if (r.d && isIsoDate(r.d)) { if (cur === "all-completed") continue; const set = cur instanceof Set ? cur : new Set<string>(); set.add(r.d); want.set(r.task_id, set); }
+    else want.set(r.task_id, "all-completed"); // one-time completion, or an edit/reassignment/deletion that can change every entry
+  }
+  const items = await feedItems(mapping, [...want].map(([task_id, dates]) => ({ task_id, dates })));
+  const next = more ? page[page.length - 1].id : String(Math.max(after, head));
+  return json({ mode: "changes", after: String(after), next_after: next, has_more: more, items, read_at: new Date().toISOString() });
+}
+
 export async function handleCommandCenter(req: Request, path: string): Promise<Response> {
   try {
     const sub = path.slice(PREFIX.length) || "/";
+    if (sub === "/work-log") {
+      if (req.method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+      const mapping = await authenticateCredential(req);
+      return await workLogFeed(new URL(req.url), mapping);
+    }
     const { session: s, capability, mapping, ccActor } = await authenticate(req);
     const write = !["GET", "HEAD"].includes(req.method);
     if (write) await hit({ bucket: `cc-writes:${accountKey(s.userId)}`, ...RATE.writes });

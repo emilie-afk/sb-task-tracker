@@ -1,6 +1,6 @@
 // Command Center task integration (server/commandCenter.ts). All people, brands and tasks are fictional.
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import { freshDb, q, app, person, brand, login, task, closePool, ORIGIN, type Who } from "./helpers";
+import { freshDb, q, app, person, brand, login, task, call, closePool, ORIGIN, type Who } from "./helpers";
 
 const TOKEN = "cc-test-token-0123456789-abcdefghijklmnop";
 let sb: string, other: string;
@@ -260,5 +260,108 @@ describe("actor-scoped task list (live permissions, nothing cached)", () => {
     const seoTask = await task(admin, { title: "List: SEO", brand_id: sb, assignee_id: outsider });
     for (const who of ["cc-mgmt-01", "cc-lead-01", "cc-thao-01"])
       expect((await cc(who, "GET", "/tasks")).body.tasks.map((x: any) => x.id)).not.toContain(seoTask.id);
+  });
+});
+
+describe("completed-work feed for Command Center Log work", () => {
+  // Completions are read from task_history once settled (20 s). Tests age the history instead of waiting.
+  const settle = () => q("update task_history set at = at - interval '1 minute' where at > now() - interval '1 minute'");
+  const feed = async (qs: string) => { await settle(); return cc(null, "GET", `/work-log?${qs}`); };
+  const head = async () => (await feed("after=0&limit=1000")).body.next_after as string;
+  let thaoCookie: Who;
+  beforeAll(async () => { thaoCookie = await login(thao); });
+
+  it("needs the credential only (no actor), is read-only and off when switched off", async () => {
+    expect((await cc(null, "GET", "/work-log?after=0")).status).toBe(200);
+    const none = await app(new Request(`${ORIGIN}/api/command-center/v1/work-log?after=0`));
+    expect(none.status).toBe(401);
+    expect((await cc(null, "POST", "/work-log?after=0", {})).status).toBe(405);
+    process.env.COMMAND_CENTER_TASKS_ENABLED = "false";
+    expect((await cc(null, "GET", "/work-log?after=0")).status).toBe(503);
+  });
+
+  it("a completion made directly in Task Tracker appears once, keyed by task id; reopening and completing again update the same key", async () => {
+    const start = await head();
+    const t = await task(admin, { title: "Feed: direct completion", brand_id: sb, assignee_id: thao });
+    const d = await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
+    expect(d.status).toBe(200);
+    const a = await feed(`after=${start}`);
+    const mine = a.body.items.filter((i: any) => i.task_id === t.id);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ key: t.id, occurrence_date: null, in_scope: true, done: true, title: "Feed: direct completion", owner_id: thao,
+      url: expect.stringMatching(new RegExp(`/#/tasks/${t.id}$`)) });
+    expect(mine[0].completed_on).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    // the same cursor again gives the same answer (retries are safe); the next cursor gives nothing new
+    expect((await feed(`after=${start}`)).body.items.filter((i: any) => i.task_id === t.id)).toEqual(mine);
+    expect((await feed(`after=${a.body.next_after}`)).body.items.filter((i: any) => i.task_id === t.id)).toEqual([]);
+
+    const r = await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: false, version: d.body.task.version });
+    const b = await feed(`after=${a.body.next_after}`);
+    expect(b.body.items.filter((i: any) => i.task_id === t.id)).toEqual([expect.objectContaining({ key: t.id, in_scope: true, done: false, completed_on: null })]);
+    await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: true, version: r.body.task.version });
+    const c = await feed(`after=${b.body.next_after}`);
+    expect(c.body.items.filter((i: any) => i.task_id === t.id)).toEqual([expect.objectContaining({ key: t.id, done: true })]);
+  });
+
+  it("entries that have not settled are left for the next read", async () => {
+    const start = await head();
+    const t = await task(admin, { title: "Feed: unsettled", brand_id: sb, assignee_id: thao });
+    await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
+    const early = await cc(null, "GET", `/work-log?after=${start}`); // no settle()
+    expect(early.body.items.filter((i: any) => i.task_id === t.id)).toEqual([]);
+    expect((await feed(`after=${early.body.next_after}`)).body.items.filter((i: any) => i.task_id === t.id)).toHaveLength(1);
+  });
+
+  it("each occurrence of a repeating task is its own key (task id + occurrence date)", async () => {
+    const start = await head();
+    const rep = await task(admin, { title: "Feed: daily", brand_id: sb, assignee_id: thao, type: "routine", due_date: "2026-01-01", recurrence: "daily" });
+    const today = (await q("select (now() at time zone 'Asia/Ho_Chi_Minh')::date::text d"))[0].d as string;
+    const yest = (await q("select ((now() at time zone 'Asia/Ho_Chi_Minh')::date - 1)::text d"))[0].d as string;
+    for (const d of [yest, today]) expect((await call(thaoCookie, "POST", `/tasks/${rep.id}/completion`, { done: true, occurrence_date: d })).status).toBe(200);
+    const a = await feed(`after=${start}`);
+    const items = a.body.items.filter((i: any) => i.task_id === rep.id);
+    expect(items.map((i: any) => i.key).sort()).toEqual([`${rep.id}:${today}`, `${rep.id}:${yest}`].sort());
+    expect(items.every((i: any) => i.done && i.title === "Feed: daily")).toBe(true);
+    await call(thaoCookie, "POST", `/tasks/${rep.id}/completion`, { done: false, occurrence_date: yest });
+    const b = await feed(`after=${a.body.next_after}`);
+    expect(b.body.items.filter((i: any) => i.task_id === rep.id)).toEqual([expect.objectContaining({ key: `${rep.id}:${yest}`, done: false })]);
+  });
+
+  it("an edit of done work re-sends it with the new title", async () => {
+    const t = await task(admin, { title: "Feed: before edit", brand_id: sb, assignee_id: thao });
+    const d = await call(thaoCookie, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
+    const start = await head();
+    await call(admin, "PATCH", `/tasks/${t.id}`, { version: d.body.task.version, title: "Feed: after edit" });
+    expect((await feed(`after=${start}`)).body.items.filter((i: any) => i.task_id === t.id)).toEqual([expect.objectContaining({ done: true, title: "Feed: after edit" })]);
+  });
+
+  it("work outside the mapped Marketing members is answered without details, also after a reassignment or deletion", async () => {
+    const start = await head();
+    const seo = await task(admin, { title: "Feed: SEO secret", brand_id: sb, assignee_id: outsider });
+    await call(admin, "POST", `/tasks/${seo.id}/completion`, { done: true, version: seo.version });
+    const moved = await task(admin, { title: "Feed: moved", brand_id: sb, assignee_id: thao });
+    const md = await call(thaoCookie, "POST", `/tasks/${moved.id}/completion`, { done: true, version: moved.version });
+    const gone = await task(admin, { title: "Feed: deleted", brand_id: sb, assignee_id: thao });
+    await call(thaoCookie, "POST", `/tasks/${gone.id}/completion`, { done: true, version: gone.version });
+    const mid = await feed(`after=${start}`);
+    expect(mid.body.items.find((i: any) => i.task_id === seo.id)).toEqual({ key: seo.id, task_id: seo.id, occurrence_date: null, in_scope: false });
+    expect(JSON.stringify(mid.body)).not.toContain("SEO secret");
+    await call(admin, "POST", `/tasks/${moved.id}/reassign`, { assignee_id: outsider, version: md.body.task.version });
+    const g = (await q("select version from tasks where id = $1", [gone.id]))[0].version;
+    expect((await call(admin, "DELETE", `/tasks/${gone.id}?version=${g}`)).status).toBe(200);
+    const after = await feed(`after=${mid.body.next_after}`);
+    expect(after.body.items.find((i: any) => i.task_id === moved.id)).toMatchObject({ in_scope: false });
+    expect(after.body.items.find((i: any) => i.task_id === gone.id)).toMatchObject({ in_scope: false });
+  });
+
+  it("reconciliation lists every Marketing completion since a date, and refuses long windows", async () => {
+    const t = await task(admin, { title: "Feed: reconcile", brand_id: sb, assignee_id: mai });
+    await call(admin, "POST", `/tasks/${t.id}/completion`, { done: true, version: t.version });
+    const today = (await q("select (now() at time zone 'Asia/Ho_Chi_Minh')::date::text d"))[0].d as string;
+    const r = await feed(`from=${today}`);
+    expect(r.body).toMatchObject({ mode: "reconcile", complete: true });
+    expect(r.body.items.find((i: any) => i.task_id === t.id)).toMatchObject({ done: true, owner_id: mai });
+    expect(r.body.items.every((i: any) => i.in_scope && i.done)).toBe(true);
+    expect((await cc(null, "GET", "/work-log?from=2020-01-01")).status).toBe(400);
   });
 });
