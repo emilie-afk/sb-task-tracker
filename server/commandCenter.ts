@@ -270,10 +270,15 @@ async function workLogFeed(url: URL, mapping: Mapping) {
   const raw = url.searchParams.get("after") ?? "";
   const m = raw === "" ? ["", "0", "0"] : CURSOR_RE.exec(raw);
   if (!m) throw badRequest("after must be a cursor from an earlier answer.");
+  // Capture one boundary BEFORE selecting history and use it for both the query and the returned cursor.
+  // A later snapshot could advance xmin past a transaction that committed just after this SELECT,
+  // skipping its rows even though they were absent from this response.
+  const upper = await watermark();
+  const upperTx = upper.split(".")[0];
   const rows = await query<{ tx: string; id: string; task_id: string; d: string | null }>(
     `select tx::text tx, id::text id, task_id, changes->>'occurrence_date' d from task_history
-      where (tx, id) > ($1::xid8, $2::bigint) and tx < pg_snapshot_xmin(pg_current_snapshot()) and action = any($3::text[])
-      order by tx, id limit $4`, [m[1], m[2], FEED_ACTIONS, limit + 1]);
+      where (tx, id) > ($1::xid8, $2::bigint) and tx < $5::xid8 and action = any($3::text[])
+      order by tx, id limit $4`, [m[1], m[2], FEED_ACTIONS, limit + 1, upperTx]);
   const more = rows.length > limit;
   const page = rows.slice(0, limit);
   const want = new Map<string, Set<string> | "all-completed" | null>();
@@ -285,7 +290,7 @@ async function workLogFeed(url: URL, mapping: Mapping) {
   const items = await feedItems(mapping, [...want].map(([task_id, dates]) => ({ task_id, dates })));
   // Caught up: move to the watermark (everything below it is final, including rows of other actions).
   let next = more ? `${page[page.length - 1].tx}.${page[page.length - 1].id}` : page.length ? `${page[page.length - 1].tx}.${page[page.length - 1].id}` : raw || "0.0";
-  if (!more) { const w = await watermark(); if (cmpCursor(w, next) > 0) next = w; }
+  if (!more && cmpCursor(upper, next) > 0) next = upper;
   return json({ mode: "changes", after: raw || null, next_after: next, has_more: more, items, read_at: new Date().toISOString() });
 }
 function cmpCursor(a: string, b: string) {
